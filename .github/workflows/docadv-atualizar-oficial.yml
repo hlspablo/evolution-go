@@ -1,0 +1,143 @@
+# Robô do DOC ADV: toda segunda (e à mão), procura versão nova da Evolution Go oficial e abre um PR na docadv.
+# Sem conflito: o PR já vem com a junção feita, os testes rodados e a imagem montada.
+# Com conflito com as nossas mudanças: o PR aponta para a versão oficial e lista os arquivos a resolver.
+# Nada entra sozinho: aprovar = fazer o merge do PR. PR fechado sem merge não é reaberto para a mesma versão.
+name: DOC ADV - atualizar versão oficial
+
+on:
+  schedule:
+    - cron: "30 11 * * 1" # segunda, 08:30 em Brasília
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: docadv-atualizar-oficial
+  cancel-in-progress: false
+
+env:
+  BASE: docadv
+  OFICIAL: evolution-foundation/evolution-go
+
+jobs:
+  atualizar:
+    runs-on: ubuntu-latest
+    steps:
+      # Sem credencial gravada: os testes e a montagem rodam código de fora.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Procurar versão oficial nova
+        id: versao
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api "repos/$OFICIAL/releases/latest" -q .tag_name)
+          if ! [[ "$tag" =~ ^v?[0-9]+(\.[0-9]+)+$ ]]; then
+            echo "::error::Tag oficial em formato inesperado"
+            exit 1
+          fi
+          git fetch -q "https://github.com/$OFICIAL.git" "refs/tags/$tag"
+          commit=$(git rev-parse 'FETCH_HEAD^{commit}')
+          ramo="robo/oficial-$tag"
+          nova=sim
+          if git merge-base --is-ancestor "$commit" HEAD; then
+            echo "A oficial $tag já está na $BASE."
+            nova=nao
+          elif [ "$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$ramo" --state all --json number -q length)" != 0 ]; then
+            echo "Já existe PR para a oficial $tag."
+            nova=nao
+          fi
+          { echo "tag=$tag"; echo "commit=$commit"; echo "ramo=$ramo"; echo "nova=$nova"; } >> "$GITHUB_OUTPUT"
+
+      - name: Juntar com as nossas mudanças
+        id: juncao
+        if: steps.versao.outputs.nova == 'sim'
+        env:
+          TAG: ${{ steps.versao.outputs.tag }}
+          COMMIT: ${{ steps.versao.outputs.commit }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git merge --no-ff -m "merge: Evolution Go $TAG oficial na $BASE" "$COMMIT"; then
+            echo "limpa=sim" >> "$GITHUB_OUTPUT"
+          else
+            git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflitos"
+            git merge --abort
+            # Falha sem conflito não é caso de PR: melhor a execução ficar vermelha.
+            [ -s "$RUNNER_TEMP/conflitos" ]
+            git checkout -q --detach "$COMMIT"
+            echo "limpa=nao" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-go@v5
+        if: steps.juncao.outputs.limpa == 'sim'
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Rodar os testes
+        id: testes
+        if: steps.juncao.outputs.limpa == 'sim'
+        continue-on-error: true
+        run: go test ./pkg/...
+
+      - name: Montar a imagem para testar (sem publicar)
+        id: montagem
+        if: steps.juncao.outputs.limpa == 'sim'
+        continue-on-error: true
+        run: docker build -t teste-docadv .
+
+      - name: Abrir o PR para aprovação
+        if: steps.versao.outputs.nova == 'sim'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.versao.outputs.tag }}
+          RAMO: ${{ steps.versao.outputs.ramo }}
+          LIMPA: ${{ steps.juncao.outputs.limpa }}
+          TESTES: ${{ steps.testes.outcome }}
+          MONTAGEM: ${{ steps.montagem.outcome }}
+        run: |
+          gh auth setup-git
+          if ! git push --force "https://github.com/$GITHUB_REPOSITORY.git" "HEAD:refs/heads/$RAMO"; then
+            echo "::error::Há Evolution Go oficial $TAG, mas o envio do ramo falhou. Se ela mexe em .github/workflows, o GitHub barra o robô: junte à mão."
+            exit 1
+          fi
+          resultado() { [ "$1" = success ] && echo "✅ passou" || echo "❌ falhou"; }
+          {
+            echo "O robô achou uma versão nova da Evolution Go oficial."
+            echo
+            echo "- **Versão:** \`$TAG\`"
+            echo "- **O que mudou:** https://github.com/$OFICIAL/releases/tag/$TAG"
+            if [ "$LIMPA" = sim ]; then
+              echo "- **Junção com as nossas mudanças:** ✅ sem conflito"
+              echo "- **Testes:** $(resultado "$TESTES")"
+              echo "- **Montagem da imagem:** $(resultado "$MONTAGEM")"
+            else
+              echo "- **Junção com as nossas mudanças:** ⚠️ precisa de ajuste à mão. Testes e montagem não rodaram."
+              echo
+              echo "**Arquivos em conflito:**"
+              sed 's/.*/- `&`/' "$RUNNER_TEMP/conflitos"
+              echo
+              echo "Este ramo aponta para a versão oficial pura. Resolva os conflitos localmente, mantendo as nossas mudanças, e rode os testes antes do merge."
+            fi
+            echo
+            echo "**Antes do merge:** teste em contêiner isolado se as conexões se mantêm na troca."
+            echo
+            echo "**Para aprovar:** faça o merge. A imagem é publicada no GHCR com a tag \`docadv-<commit>\`."
+            echo "Ela só vai para a VPS quando alguém rodar \`/opt/evolution-go/atualizar.sh docadv-<commit>\`."
+          } > "$RUNNER_TEMP/corpo.md"
+          if [ "$LIMPA" != sim ]; then
+            marca="⚠️"
+          elif [ "$TESTES" = success ] && [ "$MONTAGEM" = success ]; then
+            marca="✅"
+          else
+            marca="❌"
+          fi
+          gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE" --head "$RAMO" \
+            --title "$marca Evolution Go oficial $TAG" --body-file "$RUNNER_TEMP/corpo.md"
