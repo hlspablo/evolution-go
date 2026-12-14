@@ -97,6 +97,7 @@ type whatsmeowService struct {
 	natsProducer       producer_interfaces.Producer
 	loggerWrapper      *logger_wrapper.LoggerManager
 	passkeyCeremony    *ceremony.Store
+	reconexoes         *reconexoes
 }
 
 type MyClient struct {
@@ -130,6 +131,8 @@ type MyClient struct {
 	loggerWrapper      *logger_wrapper.LoggerManager
 	qrcodeCount        int
 	passkeyCeremony    *ceremony.Store
+	aoCair             func()
+	aoEncerrar         func()
 }
 
 func (mycli *MyClient) persistMessageAsync(message message_model.Message) {
@@ -367,11 +370,27 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 	var deviceStore *store.Device
 	var err error
 
-	if w.clientPointer.Get(cd.Instance.Id) != nil {
-		if w.clientPointer.Get(cd.Instance.Id).IsConnected() {
+	concluirPartida, ok := w.reconexoes.iniciarPartida(cd.Instance.Id)
+	if !ok {
+		w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Client is already starting, ignoring duplicate start", cd.Instance.Id)
+		return
+	}
+	defer concluirPartida()
+
+	if atual := w.clientPointer.Get(cd.Instance.Id); atual != nil {
+		if atual.IsConnected() {
 			return
 		}
 	}
+
+	// Todo return daqui até o laço é uma partida que falhou.
+	var criado *whatsmeow.Client
+	conectou := false
+	defer func() {
+		if !conectou {
+			w.partidaFalhou(cd.Instance, criado)
+		}
+	}()
 
 	container, err := w.getAuthContainer()
 	if err != nil {
@@ -405,6 +424,9 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 
 	var version clientVersion
 
+	// store.DeviceProps é global na biblioteca: sem trava, números que ligam
+	// juntos escrevem um por cima do outro.
+	devicePropsMu.Lock()
 	platformID, ok := waCompanionReg.DeviceProps_PlatformType_value[strings.ToUpper("chrome")]
 	if ok {
 		store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_PlatformType(platformID).Enum()
@@ -415,8 +437,10 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 
 	store.DeviceProps.Os = &cd.Instance.OsName
 	store.DeviceProps.RequireFullSync = proto.Bool(true)
+	devicePropsMu.Unlock()
 
 	if w.config.WhatsappVersionMajor != 0 && w.config.WhatsappVersionMinor != 0 && w.config.WhatsappVersionPatch != 0 {
+		devicePropsMu.Lock()
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Setting whatsapp version to %d.%d.%d", cd.Instance.Id, w.config.WhatsappVersionMajor, w.config.WhatsappVersionMinor, w.config.WhatsappVersionPatch)
 		version.Major = w.config.WhatsappVersionMajor
 		if err == nil {
@@ -430,6 +454,7 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 		if err == nil {
 			store.DeviceProps.Version.Tertiary = proto.Uint32(uint32(version.Patch))
 		}
+		devicePropsMu.Unlock()
 	} else {
 		// Try to fetch version from WhatsApp Web
 		webVersion, err := fetchWhatsAppWebVersion()
@@ -438,9 +463,11 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 		} else {
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Setting whatsapp version from web to %d.%d.%d", cd.Instance.Id, webVersion.Major, webVersion.Minor, webVersion.Patch)
 			version = *webVersion
+			devicePropsMu.Lock()
 			store.DeviceProps.Version.Primary = proto.Uint32(uint32(version.Major))
 			store.DeviceProps.Version.Secondary = proto.Uint32(uint32(version.Minor))
 			store.DeviceProps.Version.Tertiary = proto.Uint32(uint32(version.Patch))
+			devicePropsMu.Unlock()
 		}
 	}
 
@@ -453,6 +480,7 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 	clientLog := waLog.Stdout("Client", minLevel, true)
 	client := whatsmeow.NewClient(deviceStore, clientLog)
 
+	criado = client
 	w.clientPointer.Set(cd.Instance.Id, client)
 
 	if cd.IsProxy {
@@ -536,6 +564,8 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 		loggerWrapper:      w.loggerWrapper,
 		qrcodeCount:        0,
 		passkeyCeremony:    w.passkeyCeremony,
+		aoCair:             func() { w.clienteCaiu(cd.Instance.Id, client) },
+		aoEncerrar:         func() { w.clienteEncerrado(cd.Instance.Id, client) },
 	}
 
 	mycli.eventHandlerID = mycli.WAClient.AddEventHandler(mycli.myEventHandler)
@@ -612,8 +642,16 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 	}
 
 	// Removed auto-reconnect logic to prevent infinite loops
+	// (a reconexão com espera crescente fica em reconexao.go)
+	conectou = true
+	concluirPartida()
 
 	for {
+		if w.clientPointer.Get(cd.Instance.Id) != client {
+			w.clienteSubstituido(cd.Instance.Id, client)
+			return
+		}
+
 		select {
 		case <-w.killChannel.Get(cd.Instance.Id):
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("Received kill signal for user '%s'", cd.Instance.Id)
@@ -1150,9 +1188,15 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		}
 	case *events.StreamReplaced:
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Received StreamReplaced event", mycli.userID)
+		mycli.aoEncerrar()
+		return
+	case *events.ClientOutdated:
+		mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Client outdated (405), WhatsApp refused this version", mycli.userID)
+		mycli.aoEncerrar()
 		return
 	case *events.TemporaryBan:
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] User received temporary ban for %s", mycli.userID, evt.Code.String())
+		mycli.aoEncerrar()
 		doWebhook = true
 		postMap["event"] = "TemporaryBan"
 
@@ -2004,6 +2048,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		doWebhook = true
 		postMap["event"] = "ConnectFailure"
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Connection failed with reason %s", mycli.userID, evt.Reason.String())
+		mycli.aoEncerrar()
 
 		// Limpar cache de userInfo para esta instância
 		mycli.userInfoCache.Delete(mycli.Instance.Token)
@@ -2016,6 +2061,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
 		}
 	case *events.Disconnected:
+		if mycli.clientPointer.Get(mycli.userID) != mycli.WAClient {
+			return // Cliente antigo: o estado no banco já é do novo.
+		}
 		doWebhook = true
 		postMap["event"] = "Disconnected"
 
@@ -2030,13 +2078,8 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
 		}
 
-		// Trigger instance restart via websocket-capable service (non-blocking)
-		go func(instanceID string) {
-			mycli.loggerWrapper.GetLogger(instanceID).LogInfo("[%s] Disconnected detected, restarting instance", instanceID)
-			if err := mycli.service.ReconnectClient(instanceID); err != nil {
-				mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Failed to restart instance: %v", instanceID, err)
-			}
-		}(mycli.userID)
+		// Reconexão com espera crescente (reconexao.go), sem travar o evento
+		go mycli.aoCair()
 	case *events.LabelEdit:
 		doWebhook = true
 		postMap["event"] = "LabelEdit"
@@ -2487,6 +2530,8 @@ func (w whatsmeowService) ConnectOnStartup(clientName string) {
 			w.loggerWrapper.GetLogger(clientName).LogError("[%s] Error starting client: %s", clientName, err)
 		}
 	}
+
+	w.religarCaidas(clientName, instances)
 }
 
 func getExtensionFromMimeType(mimeType string) string {
@@ -2667,7 +2712,8 @@ func fetchWhatsAppWebVersion() (*clientVersion, error) {
 		return cachedWebVersion, nil
 	}
 
-	resp, err := http.Get("https://web.whatsapp.com/sw.js")
+	// Com a trava presa e sem prazo, uma resposta pendurada pararia todas as partidas.
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("https://web.whatsapp.com/sw.js")
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch WhatsApp Web version: %v", err)
 	}
@@ -2880,6 +2926,7 @@ func NewWhatsmeowService(
 		natsProducer:       natsProducer,
 		loggerWrapper:      loggerWrapper,
 		passkeyCeremony:    ceremony.NewStore(),
+		reconexoes:         novasReconexoes(),
 	}
 }
 

@@ -3,6 +3,14 @@
 ## Não lançado
 
 ### 🔧 Correções
+- **Reconexão com espera crescente** (`pkg/whatsmeow/service/reconexao.go`) — de 2 s até
+  5 min, uma tentativa agendada por instância. Antes era a cada 2 s, sem limite.
+- **Nenhum número pareado fica para trás** — ao subir, o servidor religa também quem estava
+  fora e continua pareado; falha logo no `Connect` ou banco fora também reagenda.
+- **Um cliente por instância** — partidas simultâneas não abrem dois clientes, e a goroutine
+  da conexão antiga encerra em vez de escutar o canal de kill da nova.
+- **Mapas compartilhados com trava** (PR #196 da oficial) — fim do `fatal error: concurrent
+  map read and map write`, que derrubou todas as instâncias em 14/12/2026.
 - **whatsmeow atualizado para 2026-11-02** — a versão fixada na 0.7.2
   (commit `b572e5bcb92b`, de 30/06/2026) ficou 125 dias atrás do upstream. O
   WhatsApp subiu a versão mínima de cliente nesse intervalo e passou a recusar a
